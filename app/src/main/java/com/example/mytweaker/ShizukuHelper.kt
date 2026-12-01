@@ -1,129 +1,158 @@
 package com.example.mytweaker
 
+import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuRemoteProcess
 import java.io.BufferedReader
 import java.io.InputStreamReader
 
-enum class ShizukuStatus {
-    ACTIVE,
-    NOT_RUNNING,
-    NEEDS_PERMISSION,
-    UNSUPPORTED
-}
-
-data class ShellResult(
-    val command: String,
-    val output: String,
-    val exitCode: Int,
-    val isSuccess: Boolean
-)
-
 object ShizukuHelper {
 
-    const val PERMISSION_REQUEST_CODE = 1001
-
-    /**
-     * Memeriksa status layanan dan izin Shizuku saat ini.
-     */
-    fun checkStatus(): ShizukuStatus {
-        return try {
-            if (!Shizuku.pingBinder()) {
-                ShizukuStatus.NOT_RUNNING
-            } else if (Shizuku.isPreV11()) {
-                ShizukuStatus.UNSUPPORTED
-            } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                ShizukuStatus.ACTIVE
-            } else {
-                ShizukuStatus.NEEDS_PERMISSION
-            }
-        } catch (e: Exception) {
-            ShizukuStatus.NOT_RUNNING
-        }
+    fun hasWriteSecureSettings(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_SECURE_SETTINGS
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
-    /**
-     * Meminta izin akses Shizuku ke pengguna.
-     */
-    fun requestPermission(): Boolean {
+    fun isShizukuRunning(): Boolean {
         return try {
-            if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
-                false
-            } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
-                true
-            } else {
-                true
-            }
+            Shizuku.pingBinder()
         } catch (e: Exception) {
             false
         }
     }
 
-    /**
-     * Mengeksekusi perintah shell melalui Shizuku.newProcess di thread IO.
-     * Pada Shizuku API 13.1.5, metode newProcess bersifat private sehingga diakses via refleksi.
-     */
-    suspend fun executeCommand(command: String): ShellResult = withContext(Dispatchers.IO) {
-        if (checkStatus() != ShizukuStatus.ACTIVE) {
-            return@withContext ShellResult(
-                command = command,
-                output = "Gagal: Shizuku belum aktif atau izin belum diberikan.",
-                exitCode = -1,
-                isSuccess = false
-            )
+    fun hasShizukuPermission(): Boolean {
+        if (!isShizukuRunning()) return false
+        return try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun requestShizukuPermission(requestCode: Int = 1001) {
+        if (isShizukuRunning() && !hasShizukuPermission()) {
+            Shizuku.requestPermission(requestCode)
+        }
+    }
+
+    suspend fun isRootAvailable(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+            val exitCode = process.waitFor()
+            exitCode == 0
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // 1. Tweak Animasi: Prioritas WRITE_SECURE_SETTINGS -> Fallback Shizuku/Root
+    suspend fun setAnimationScale(context: Context, scale: Float): String = withContext(Dispatchers.IO) {
+        if (hasWriteSecureSettings(context)) {
+            return@withContext try {
+                val cr = context.contentResolver
+                Settings.Global.putFloat(cr, Settings.Global.WINDOW_ANIMATION_SCALE, scale)
+                Settings.Global.putFloat(cr, Settings.Global.TRANSITION_ANIMATION_SCALE, scale)
+                Settings.Global.putFloat(cr, Settings.Global.ANIMATOR_DURATION_SCALE, scale)
+                "Sukses [WRITE_SECURE_SETTINGS]: Skala animasi diubah ke ${scale}x"
+            } catch (e: Exception) {
+                "Gagal [WRITE_SECURE_SETTINGS]: ${e.message}"
+            }
         }
 
-        var process: Process? = null
-        try {
-            val newProcessMethod = Shizuku::class.java.getDeclaredMethod(
+        val cmd = "settings put global window_animation_scale $scale && " +
+                  "settings put global transition_animation_scale $scale && " +
+                  "settings put global animator_duration_scale $scale"
+        runShellHybrid(cmd)
+    }
+
+    // 2. Mode Performa: Prioritas WRITE_SECURE_SETTINGS -> Fallback Shizuku/Root
+    suspend fun setPerformanceMode(context: Context, enabled: Boolean): String = withContext(Dispatchers.IO) {
+        val stateInt = if (enabled) 0 else 1 // 0 = Matikan Low Power (Performa), 1 = Hemat Daya
+        val stateBool = if (enabled) "true" else "false"
+
+        if (hasWriteSecureSettings(context)) {
+            return@withContext try {
+                val cr = context.contentResolver
+                Settings.Global.putInt(cr, "low_power", stateInt)
+                Settings.Global.putInt(cr, "cached_apps_freezer", if (enabled) 0 else 1)
+                "Sukses [WRITE_SECURE_SETTINGS]: Mode Performa = ${if (enabled) "AKTIF" else "NONAKTIF"}"
+            } catch (e: Exception) {
+                "Gagal [WRITE_SECURE_SETTINGS]: ${e.message}"
+            }
+        }
+
+        runShellHybrid("cmd power set-fixed-performance-mode-enabled $stateBool")
+    }
+
+    // 3. Trim Cache: Wajib Shell (Prioritas Shizuku -> Fallback Root)
+    suspend fun trimCache(): String {
+        return runShellHybrid("pm trim-caches 999G")
+    }
+
+    // Eksekutor Shell Hybrid (Shizuku -> Root)
+    suspend fun runShellHybrid(command: String): String = withContext(Dispatchers.IO) {
+        if (hasShizukuPermission()) {
+            return@withContext runShizukuCommand(command)
+        }
+        if (isRootAvailable()) {
+            return@withContext runRootCommand(command)
+        }
+        "Error: Butuh akses Shizuku atau Root untuk menjalankan perintah ini."
+    }
+
+    private fun runShizukuCommand(command: String): String {
+        return try {
+            val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
                 Array<String>::class.java,
                 Array<String>::class.java,
                 String::class.java
-            ).apply {
-                isAccessible = true
-            }
-
-            process = newProcessMethod.invoke(
+            )
+            method.isAccessible = true
+            val process = method.invoke(
                 null,
                 arrayOf("sh", "-c", command),
                 null,
                 null
-            ) as Process
+            ) as ShizukuRemoteProcess
 
-            val stdOut = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
-            val stdErr = BufferedReader(InputStreamReader(process.errorStream)).use { it.readText() }
+            val output = BufferedReader(InputStreamReader(process.inputStream)).readText()
+            val error = BufferedReader(InputStreamReader(process.errorStream)).readText()
             val exitCode = process.waitFor()
 
-            val combinedOutput = buildString {
-                if (stdOut.isNotBlank()) append(stdOut.trim())
-                if (stdErr.isNotBlank()) {
-                    if (isNotEmpty()) append("\n")
-                    append(stdErr.trim())
-                }
-                if (isEmpty()) {
-                    append(if (exitCode == 0) "Berhasil (exit code 0)" else "Gagal (exit code $exitCode)")
-                }
+            when {
+                exitCode == 0 && output.isBlank() -> "Sukses [Shizuku]: $command"
+                exitCode == 0 -> "Sukses [Shizuku]:\n$output"
+                else -> "Gagal [Shizuku] (Code $exitCode):\n$error"
             }
-
-            ShellResult(
-                command = command,
-                output = combinedOutput,
-                exitCode = exitCode,
-                isSuccess = exitCode == 0
-            )
         } catch (e: Exception) {
-            ShellResult(
-                command = command,
-                output = "Error eksekusi: ${e.cause?.message ?: e.message ?: "Unknown error"}",
-                exitCode = -1,
-                isSuccess = false
-            )
-        } finally {
-            process?.destroy()
+            "Exception [Shizuku]: ${e.message}"
+        }
+    }
+
+    private fun runRootCommand(command: String): String {
+        return try {
+            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
+            val output = BufferedReader(InputStreamReader(process.inputStream)).readText()
+            val error = BufferedReader(InputStreamReader(process.errorStream)).readText()
+            val exitCode = process.waitFor()
+
+            when {
+                exitCode == 0 && output.isBlank() -> "Sukses [Root]: $command"
+                exitCode == 0 -> "Sukses [Root]:\n$output"
+                else -> "Gagal [Root] (Code $exitCode):\n$error"
+            }
+        } catch (e: Exception) {
+            "Exception [Root]: ${e.message}"
         }
     }
 }
